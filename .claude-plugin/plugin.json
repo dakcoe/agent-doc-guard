@@ -1,6 +1,6 @@
 {
   "name": "agent-doc-guard",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stops agents from filling AGENTS.md, CLAUDE.md and skills with dates, anecdotes and one-off special cases. After an agent adds to an instruction file, shows it the rules and the lines that need fixing.",
   "author": {
     "name": "dakcoe"

@@ -9,8 +9,8 @@ judgement. This hook shows the agent what it just added to such a file, next to 
 It never refuses an edit or puts a file back.
 
 File edits (Claude Code: Edit/Write/MultiEdit, Codex: apply_patch): before the edit, the text of each
-  instruction file it adds lines to is kept. After the edit has run, the file is compared with that text
-  and the agent is told:
+  instruction file it adds lines to is kept, with the text the edit makes of it. After the edit has run,
+  the two are compared and the agent is told:
   - the first time in a session that it adds to a file: the rules and the lines it added;
   - whenever any added line needs fixing: those lines and how to fix them.
   Added lines are checked for dates by pattern, then a small model judges them from the diff, with the
@@ -42,6 +42,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Iterator
 
 HOME = Path.home()
 GUARD_ENV = "AGENT_DOC_GUARD_ACTIVE"
@@ -56,6 +57,8 @@ SHOWN_LINES = 30
 NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", "MEMORY.md"}
 AGENT_HOMES = [HOME / ".claude", HOME / ".codex"]
 NOT_REFERENCE = [HOME / ".claude" / "plans"]
+# Claude Code keeps its memory notes in ~/.claude/projects/<project>/memory
+MEMORY_ROOT = HOME / ".claude" / "projects"
 # Change logs are meant to hold dates and history
 LOG_NAME = re.compile(r"^(?:CHANGELOG|CHANGES|HISTORY|RELEASE[-_]?NOTES)\b.*\.md$", re.IGNORECASE)
 MAX_DOC_CHARS = 24_000
@@ -64,7 +67,11 @@ MAX_DIFF_CHARS = 5_000
 # the user's latest messages shown to the judge
 USER_MESSAGES = 3
 USER_CHARS = 1_500
-TRANSCRIPT_TAIL = 2_000_000
+# a transcript can be gigabytes long, most of it images, so it is read from the end in blocks of this size
+READ_BLOCK = 4_000_000
+# sent into the conversation by a program, not typed: tags, injected files, notices, messages from other agents
+NOT_TYPED = ("<", "# AGENTS.md instructions", "[Request interrupted", "[SYSTEM NOTIFICATION",
+             "──── From:", "You are working inside Orca")
 HANGUL = re.compile(r"[가-힣]")
 
 DATE_PATTERNS = [
@@ -123,6 +130,13 @@ Facts the agent cannot know on its own (locations, commands, paths, environment,
 If nothing is wrong, set ok to true and problems to an empty list.
 For each problem, put the first 40 characters of the `+` line, without the `+`, in `line` and one sentence on how to fix it in `fix`.
 Write `fix` in the language named in [FIX LANGUAGE].
+"""
+
+PROJECT_NOTE = """[FILE KIND] A memory note about ongoing work on one project. What the work is, its dates, plans, decisions
+and current state are the content of this note, so do not report a line for being about that project or for
+holding a date. Do report duplicate and unnecessary lines, and an account of how something went that leaves the
+reader with no fact, decision or rule.
+
 """
 
 JUDGE_SCHEMA = {
@@ -258,6 +272,14 @@ def is_reference(path: Path) -> bool:
         if folder in (HOME, Path(path.anchor)):
             break
     return False
+
+
+def is_project_note(path: Path, text: str) -> bool:
+    """A note in Claude Code's memory that is marked `type: project`: it records ongoing work, not rules."""
+    if path.parent.name != "memory" or not under(path, MEMORY_ROOT):
+        return False
+    head = re.match(r"---\n(.*?)\n---", text, re.S)
+    return bool(head and re.search(r"^\s*type:\s*[\"']?project\b", head.group(1), re.M))
 
 
 def resolve(token: str, cwd: str) -> Path:
@@ -489,39 +511,69 @@ def squash(text: str) -> str:
     return text
 
 
+def lines_from_end(path: str) -> Iterator[bytes]:
+    """The lines of a file, last one first, without reading more of the file than is asked for."""
+    with open(path, "rb") as f:
+        pos, parts = f.seek(0, os.SEEK_END), []  # parts: pieces of the line being put together, last piece first
+        while pos > 0:
+            size = min(READ_BLOCK, pos)
+            pos -= size
+            f.seek(pos)
+            first, *rest = f.read(size).split(b"\n")
+            if not rest:
+                parts.append(first)
+                continue
+            yield rest[-1] + b"".join(reversed(parts))
+            yield from reversed(rest[:-1])
+            parts = [first]
+        yield b"".join(reversed(parts))
+
+
+def typed_text(d: dict) -> list[str]:
+    """What the user said in one transcript row: a message, one sent while the agent was working, or the answers
+    given to its questions. The questions are left out, since the agent wrote those."""
+    payload, queued = d.get("payload") or {}, d.get("attachment") or {}
+    if d.get("type") == "user" and not d.get("isMeta") and not d.get("isCompactSummary"):
+        result = d.get("toolUseResult")
+        answers = result.get("answers") if isinstance(result, dict) else None
+        if isinstance(answers, dict):
+            return ["\n".join(map(str, answers.values()))[:USER_CHARS]]
+        content = (d.get("message") or {}).get("content")  # Claude Code
+    elif queued.get("type") == "queued_command" and queued.get("commandMode") == "prompt" and not queued.get("isMeta"):
+        content = queued.get("prompt")  # Claude Code, sent while the agent was working
+    elif d.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+        content = payload.get("content")  # Codex
+    else:
+        return []
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    texts = [(i.get("text") or "").strip() for i in content or []
+             if isinstance(i, dict) and i.get("type") in ("text", "input_text")]
+    return [t[:USER_CHARS] for t in texts if t and not t.startswith(NOT_TYPED)]
+
+
 def user_messages(transcript: str | None) -> list[str]:
-    """The user's latest messages from a Claude Code or Codex session transcript, newest last.
-    Text the host adds in the user's place (reminders, injected AGENTS.md, command output) starts
-    with a tag or heading and is skipped."""
+    """The user's latest messages from a Claude Code or Codex session transcript, newest last. Text the host
+    or another agent puts in the user's place is skipped."""
+    out: list[str] = []
     if not transcript:
-        return []
+        return out
     try:
-        with open(transcript, "rb") as f:
-            f.seek(max(0, os.path.getsize(transcript) - TRANSCRIPT_TAIL))
-            rows = f.read().decode("utf-8", "replace").splitlines()
+        for row in lines_from_end(transcript):
+            # most of a transcript is tool output; only its rows that hold the user's answers are parsed
+            if b'"user"' not in row and b'"queued_command"' not in row:
+                continue
+            if b'"tool_result"' in row and b'"answers"' not in row:
+                continue
+            try:
+                d = json.loads(row)
+            except ValueError:
+                continue
+            out = (typed_text(d) if isinstance(d, dict) else []) + out
+            if len(out) >= USER_MESSAGES:
+                break
     except OSError:
-        return []
-    out = []
-    for row in rows:
-        try:
-            d = json.loads(row)
-        except ValueError:
-            continue
-        if not isinstance(d, dict):
-            continue
-        payload = d.get("payload") or {}
-        if d.get("type") == "user" and not d.get("isMeta"):
-            content = (d.get("message") or {}).get("content")  # Claude Code
-        elif d.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
-            content = payload.get("content")  # Codex
-        else:
-            continue
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        for item in content or []:
-            text = (item.get("text") or "").strip() if isinstance(item, dict) and item.get("type") in ("text", "input_text") else ""
-            if text and not text.startswith(("<", "# AGENTS.md instructions")):
-                out.append(text[:USER_CHARS])
+        pass
     return out[-USER_MESSAGES:]
 
 
@@ -544,7 +596,7 @@ def on_added_line(problem: dict, lines: list[str]) -> bool:
 def judge_once(host: str, path: Path, after: str, batch: list[list[str]], lang: str, said: list[str]) -> list[str] | None:
     diff = "\n".join(l for h in batch for l in h)
     message = (
-        f"[FILE] {path}\n\n[FIX LANGUAGE] {'Korean' if lang == 'ko' else 'English'}\n\n"
+        f"[FILE] {path}\n\n{PROJECT_NOTE if is_project_note(path, after) else ''}[FIX LANGUAGE] {'Korean' if lang == 'ko' else 'English'}\n\n"
         f"[DIFF]\n{diff}\n\n"
         f"[FILE AFTER EDIT]\n{after[:MAX_DOC_CHARS]}\n\n"
         f"[USER MESSAGES]\n{chr(10).join('---' + chr(10) + m for m in said) or '(none)'}"
@@ -656,7 +708,7 @@ def write_targets(words: list[str], cwd: str, line: str) -> list[Path]:
 def check_bash(host: str, command: str, cwd: str) -> None:
     """After a command that visibly wrote to instruction files: ask the agent to review what it wrote."""
     targets = [p for words, folder, line in simple_commands(command, cwd) for p in write_targets(words, folder, line)]
-    paths = list(dict.fromkeys(str(p) for p in targets if is_reference(p)))
+    paths = list(dict.fromkeys(str(p) for p in targets if is_reference(p) and not is_project_note(p, read(p))))
     if not paths:
         return
     lang = language(command)
@@ -714,7 +766,8 @@ def problems(host: str, path: Path, before: str, after: str, said: list[str]) ->
     """Lines an edit added that break the rules: dates by pattern, then the judge's findings. When the
     judge is off or cannot be reached, the word patterns stand in for it."""
     hunks = diff_hunks(before, after)
-    added = [(line, spans) for line, spans in new_words(hunks) if not dictated(line, said)]
+    # dates and what was decided are the content of a project note, so the fixed patterns do not apply to one
+    added = [] if is_project_note(path, after) else [(l, spans) for l, spans in new_words(hunks) if not dictated(l, said)]
     found = pattern_problems(added, DATE_PATTERNS)
     judged = judge(host, path, after, hunks, language(after), said) if JUDGE_ON else None
     if judged is None:
@@ -732,7 +785,7 @@ def warning(host: str, path: Path, before: str, after: str, said: list[str], fir
     msg = MESSAGES[lang]
     tool = EDIT_TOOL[host][lang]
     parts = []
-    if first:
+    if first and not is_project_note(path, after):
         quoted = "\n".join(f"+ {l}" for l in lines[:SHOWN_LINES])
         if len(lines) > SHOWN_LINES:
             quoted += "\n" + msg["more"].format(n=len(lines) - SHOWN_LINES)
@@ -744,15 +797,17 @@ def warning(host: str, path: Path, before: str, after: str, said: list[str], fir
 
 
 def before_edit(data: dict, changes: list[Change]) -> None:
-    """Keep the text of the instruction files this edit adds lines to, for the check after it."""
-    files = {str(p): b for p, b, a in changes if is_reference(p) and added_lines(diff_hunks(b, a))}
+    """Keep the instruction files this edit adds lines to, before and after it, for the check once it has run."""
+    files = {str(p): [b, a] for p, b, a in changes if is_reference(p) and added_lines(diff_hunks(b, a))}
     if files:
         pending_path(session_folder(data), data).write_text(json.dumps(files))
 
 
 def after_edit(host: str, data: dict) -> None:
-    """Compare each recorded file with what the edit left and tell the agent what to look at.
-    Nothing is refused or put back."""
+    """Check what the edit added to each recorded file and tell the agent what to look at. Nothing is refused or
+    put back. Under Claude Code the text comes from the edit, not from the saved file: it adds a session id and a
+    time to memory notes as it saves them, which the agent neither wrote nor can take out. A Codex patch is
+    only matched approximately here, so there the saved file is what counts."""
     folder = session_folder(data)
     pending = pending_path(folder, data)
     if not pending.is_file():
@@ -761,11 +816,13 @@ def after_edit(host: str, data: dict) -> None:
     pending.unlink()
     said = user_messages(data.get("transcript_path"))
     notes = []
-    for name, before in files.items():
+    for name, (before, after) in files.items():
         path = Path(name)
-        after = read(path)
-        if not added_lines(diff_hunks(before, after)):
-            continue
+        saved = read(path)
+        if host == "codex":
+            after = saved
+        if saved == before or not added_lines(diff_hunks(before, after)):
+            continue  # the edit did not run
         note = warning(host, path, before, after, said, not shown(folder, path))
         if note:
             notes.append(note)

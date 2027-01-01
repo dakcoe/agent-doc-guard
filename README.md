@@ -71,6 +71,7 @@ Needs `python3`. The review runs on the agent you are using: `claude -p` under C
   - on every edit: lines that would not help an agent on an unrelated task (dates, past incidents, one-off special cases, repeated rules), found by a small model (Haiku under Claude Code), with how to fix each. A date or story worth keeping goes to `CHANGELOG.md` next to the file, which is not checked.
 - What you asked for is not flagged. The review reads your latest messages in the session: a line you wrote out passes, and content you told the agent to keep is judged with your words in view. "Remember this" alone does not count; the agent still has to write a general rule.
 - A shell command that writes into one of those files gets a note afterwards asking the agent to review what it wrote. Copying, cloning, moving and deleting files are left alone.
+- Claude Code's memory notes are checked too: the reason for a rule stays, the incident and its date go. In notes about ongoing work (`type: project`), dates and plans are not flagged.
 - Deleting lines gets no note. English and Korean.
 
 ## Cleaning existing files

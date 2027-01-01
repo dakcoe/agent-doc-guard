@@ -150,6 +150,13 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(note(self.call("Edit", {"file_path": str(self.root / "AGENTS.md"), "old_string": "x",
                                                  "new_string": "- Rule."}, lambda: None)), "")
 
+    def test_lines_added_while_saving_are_not_checked(self):
+        path = self.root / "AGENTS.md"
+        given = note(self.call("Edit", {"file_path": str(path), "old_string": "x", "new_string": "- Rule 2."},
+                               lambda: path.write_text("modified: 2026-12-30T18:13:21Z\n- Rule 2.\n")))
+        self.assertIn("+ - Rule 2.", given)
+        self.assertNotIn("2026-12-30", given)
+
     def test_edits_in_parallel_are_kept_apart(self):
         paths = [self.root / "AGENTS.md", self.root / "docs" / "style.md"]
         payloads = [{"tool_name": "Edit", "tool_use_id": f"p{i}",
@@ -178,6 +185,14 @@ class GuardTest(unittest.TestCase):
         self.assertIn("style.md", text)
         self.assertIn("+ - Rule.", text)
         self.assertIn("apply_patch", text)
+
+    def test_codex_patch_with_two_sections_for_one_file(self):
+        path = self.root / "AGENTS.md"
+        patch = ("*** Begin Patch\n*** Update File: AGENTS.md\n@@\n # Project\n+- Rule one.\n"
+                 "*** Update File: AGENTS.md\n@@\n x\n+- Rule two.\n*** End Patch")
+        text = path.read_text().replace("# Project\n", "# Project\n- Rule one.\n").replace("x\n", "x\n- Rule two.\n")
+        given = note(self.call("apply_patch", {"command": patch}, lambda: path.write_text(text)))
+        self.assertIn("+ - Rule one.\n+ - Rule two.", given)
 
     def test_codex_patch_on_other_files_and_deletions_get_no_note(self):
         for body in ["*** Update File: notes.md\n@@\n+Fixed on 2026-10-05.", "*** Delete File: docs/style.md"]:
@@ -304,6 +319,26 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(said, ["여백은 넉넉히 두라고 적어 줘."])
         self.assertEqual(self.guard.user_messages(str(self.root / "missing.jsonl")), [])
 
+    def test_user_messages_far_from_the_end_are_found(self):
+        self.guard.READ_BLOCK = 1000
+        image = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "가" * 3000}]}}
+        said = self.transcript({"type": "user", "message": {"role": "user", "content": "첫째 말"}},
+                               {"type": "user", "message": {"role": "user", "content": "둘째 말"}}, *[image] * 20)
+        self.assertEqual(said, ["첫째 말", "둘째 말"])
+
+    def test_only_what_the_user_said_counts(self):
+        def user(text, **extra):
+            return {"type": "user", "message": {"role": "user", "content": text}, **extra}
+        said = self.transcript(
+            user("표는 빼 줘."),
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "answered"}]},
+             "toolUseResult": {"questions": [], "answers": {"어느 쪽으로 할까요?": "왼쪽으로 해", "크기는요?": "작게"}}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "색도 바꿔 줘."}},
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "done"}},
+            user("This session is being continued from a previous conversation", isCompactSummary=True),
+            user("[Request interrupted by user]"), user("──── From: another agent ────"))
+        self.assertEqual(said, ["표는 빼 줘.", "왼쪽으로 해\n작게", "색도 바꿔 줘."])
+
     def test_line_the_user_wrote_out_is_never_flagged(self):
         path = self.write("# Rules\nx\n")
         line = "- 10월 5일 이후 만든 영상은 자막을 두 줄로 쓴다."
@@ -352,6 +387,22 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("\n+- Run tests before each commit.", diff)
         self.assertNotIn("+- Run the tests before every commit.", diff)
         self.assertNotIn("Run the tests before every commit.", self.section(message, "FILE AFTER EDIT"))
+
+    def memory(self, name: str, kind: str, line: str) -> tuple[Path, str]:
+        folder = self.root.resolve() / "projects" / "p" / "memory"
+        self.guard.MEMORY_ROOT = folder.parent.parent
+        return folder / name, f"---\nname: a\nmetadata:\n  type: {kind}\n---\n{line}\n"
+
+    def test_project_note_may_hold_dates_and_plans(self):
+        path, text = self.memory("video.md", "project", "- 2026-12-27에 공개했다.")
+        self.assertEqual(self.guard.warning("claude", path, "", text, [], True), "")
+        self.assertIn("[FILE KIND]", self.messages[-1])
+
+    def test_other_memory_notes_are_checked_like_any_instruction_file(self):
+        for name, kind in (("taste.md", "feedback"), ("MEMORY.md", "feedback")):
+            path, text = self.memory(name, kind, "- 2026-12-27에 지적받았다. type: project")
+            self.assertIn("2026-12-27", self.guard.warning("claude", path, "", text, [], True))
+            self.assertNotIn("[FILE KIND]", self.messages[-1])
 
     def test_codex_patch_uses_the_same_diff(self):
         path = self.write("# Rules\n- Keep captions to two lines.\n- Run tests before committing.\n")
